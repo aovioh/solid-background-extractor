@@ -28,6 +28,12 @@ This prepares an owned run in the source parent's `.tmp` and returns background/
 
 The compact recipe contains profile, a concrete reason based on actual source viewing, and subject boxes/points or ink scopes when needed. Scripts fill hashes, dimensions, defaults, version links and review metadata. Do not write a one-off script for ordinary color/threshold/box adjustments. Existing direct engine CLIs remain an advanced fallback.
 
+## 选择与修订的方法
+
+先从用户意图确定要保留的颜色、结构和透明过渡，再选择能解释这些像素的处理方法。认识物体或选对 profile 还不足以证明选区、色彩假设和合成方式适用。框只是运算范围，框里可能混有不同成分。
+
+发现异常时，先区分**看见的现象**与**推测的原因**。按 [诊断方法](references/diagnosis.md) 对照原图、实际处理范围和同位置的输出，提出可验证的解释，再做有预期的局部修改。验收同时看症状是否改善、原有细节是否受损；“不好看的东西少了”不能单独证明修好了。简单图可直接通过，无需额外诊断报告；异常图用现有 `reason` / review `notes` 简短记录观察、依据及修改代价。
+
 ## Batch dispatch
 
 For multiple images run `workflow.py batch INPUT1 INPUT2 ...` once, then **immediately dispatch independent images to sub agent（子智能体） workers**. No serial first-image pilot in production; testing a pilot requires an explicit development/testing request. Use up to `min(8, pending images, available native slots)`, within RAM and the shared MobileSAM lock. Use the host's actual agent interface; WorkBuddy dispatch must explicitly say **子智能体**. Do not create user chats or change global concurrency.
@@ -50,6 +56,7 @@ Normal `ensure`/`exec` is offline. Reuse the shared runtime; workers never insta
 Read only what the current exception needs:
 
 - [production.md](references/production.md): normal commands, compact recipes and local revisions.
+- [diagnosis.md](references/diagnosis.md): before revising a visible defect, when regions overlap, or when the method's assumptions are uncertain; reusable source comparison and hypothesis testing, not object-specific recipes.
 - [fur_matting.md](references/fur_matting.md): fur diagnostics or parameter adjustment.
 - [calibration.md](references/calibration.md): difficult colors, mixed-layout pitfalls, original direct RGB CLI.
 - [layered_workflow.md](references/layered_workflow.md): advanced full schema or unsupported regional composition.

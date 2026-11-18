@@ -30,6 +30,8 @@ Write `RUN/recipe.json` as UTF-8 without BOM. Flat example:
 
 Preserve the source's ivory/tinted pigment; proposed inks can be overridden using `base.inks`. Default intent is `exterior_background`; use `all_background_color` only when every occurrence of that color should be removed, or `clean_cutout` for existing-alpha repair.
 
+In `reason`, briefly identify what must survive and why the method fits the source, rather than only naming the object. Check whether each region's scope also contains pixels needing a different treatment. If scopes overlap or the interpretation is uncertain, read [diagnosis.md](diagnosis.md) before choosing the composition; a region name or priority does not establish semantic pixel ownership. These observations use existing fields, not new recipe keys.
+
 Subject with white type, using illustrative coordinates that must be replaced:
 
 ```json
@@ -94,13 +96,19 @@ review --run RUN --decision revise --notes "标题黑边仍在，主体正确" -
 
 Do not write hashes, evidence JSON or pass flags manually. The facade binds the supplied observations to the exact candidate. A new numerical failure or changed candidate invalidates approval. `blocked` records an unresolved case.
 
+The `viewed` list and `--source-viewed` are caller assertions, not proof of inspection. In review `notes`, identify actual preserved features and any remaining defect; after a revision, also state whether the predicted improvement occurred and what source detail changed. Equal hashes, an error-free report, and fewer visible artifacts do not by themselves establish visual correctness. The current tool does not automatically perform these semantic comparisons.
+
 ## Local correction
 
-Write only the failing settings to `RUN/changes.json`, keyed by IDs from the review:
+Before changing parameters, use [diagnosis.md](diagnosis.md): localize the symptom, inspect its source counterpart and processing scope, and choose a small change that tests an explanation. Pick the failing region from that diagnosis, not automatically from whichever parameter is easiest to change. If interacting regions caused the defect, review and name the relevant regions together.
+
+Write only the diagnosed changes to `RUN/changes.json`, keyed by IDs from the review. Values must follow the current source and the predicted effect; no universal "cleaner edge" adjustment is implied. Example of the file's structure only:
 
 ```json
-{"title":{"settings":{"noise_floor":0.018,"alpha_cutoff":0.008}}}
+{"region_id":{"selector":{"box":[100,100,500,400]}}}
 ```
+
+The sample box is illustrative. Use this edit only for an existing box selector when the evidence identifies an incorrect scope. For MobileSAM prompts, use the target editing form below instead.
 
 ```text
 revise --run RUN --changes RUN/changes.json
@@ -108,7 +116,7 @@ revise --run RUN --changes RUN/changes.json
 
 For a single SAM target, `{"bear":{"box":[...],"positive":[[...]],"negative":[[...]]}}` updates its prompt. For multiple targets, edit `selector.targets` explicitly. `base`/`background` changes must be named as failed in the review. All unfailed regions stay unchanged; valid cached SAM predictions, image features and layer patches are reused. Changed/invalid caches are recomputed. At most two revisions, each followed by real visual review; no blind whole-image morphology.
 
-If the first semantic plan was fundamentally wrong (new/missing layer types), use an explicitly explained new owned run; local retry must not disguise a full replan.
+Compare the same crop and backgrounds before/after each revision. Keep or revert the change according to evidence, including loss of intended faint detail, color or structure. A smaller retained area is neither automatically better nor automatically wrong. If the first semantic plan was fundamentally wrong (new/missing layer types), explain the failed assumption before starting a new owned run; do not restart merely to evade the two-revision limit. At the limit, report unresolved defects instead of relaxing approval.
 
 ## Coordinator publication
 
