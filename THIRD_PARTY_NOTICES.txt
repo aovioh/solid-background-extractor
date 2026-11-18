@@ -1,0 +1,17 @@
+This repository bundles MobileSAM source code and its mobile_sam.pt checkpoint.
+
+Project: MobileSAM
+Source: https://github.com/ChaoningZhang/MobileSAM
+Upstream revision: f706ad9c4eb7f219c00d9050e46328518ffb65d2
+License: Apache License, Version 2.0
+
+The full upstream license, source headers, README and provenance are preserved
+under vendor/MobileSAM/. See vendor/MobileSAM/LICENSE and PROVENANCE.json.
+The vendored files have not been modified; integration code lives in scripts/.
+This notice does not relicense the original skill code or imply endorsement by
+the upstream authors. Preserve the license, attribution and provenance when
+copying or redistributing the bundled component. Mark any future modifications
+to the third-party files. No third-party NOTICE file was present in this bundle.
+
+Python and binary runtime packages are not committed to this repository. They
+are initialized separately when needed and remain subject to their licenses.

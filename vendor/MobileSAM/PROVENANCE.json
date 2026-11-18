@@ -1,0 +1,17 @@
+{
+  "project": "MobileSAM",
+  "source_url": "https://github.com/ChaoningZhang/MobileSAM",
+  "commit": "f706ad9c4eb7f219c00d9050e46328518ffb65d2",
+  "license": "Apache-2.0",
+  "bundled": [
+    "mobile_sam/",
+    "weights/mobile_sam.pt",
+    "LICENSE",
+    "README.md",
+    "setup.py",
+    "setup.cfg"
+  ],
+  "excluded": "Web apps, v2 alternative, notebooks, examples, Git history, bytecode",
+  "checkpoint_sha256": "6dbb90523a35330fedd7f1d3dfc66f995213d81b29a5ca8108dbcdd4e37d6c2f",
+  "modifications": "None. Integration loads state_dict with map_location=cpu and weights_only=True outside upstream code."
+}
