@@ -1,6 +1,6 @@
 interface:
   display_name: "纯色背景分离"
   short_description: "VL分区、MobileSAM主体先验与RGB净边，输出透明 PNG"
-  default_prompt: "使用 $solid-background-extractor 先判断是否需要分层，再去掉纯色背景并审核主体边缘。"
+  default_prompt: "使用 $solid-background-extractor 的生产入口去掉纯色背景，选择合适方案并审核主体和边缘。"
 policy:
   allow_implicit_invocation: true

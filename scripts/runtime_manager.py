@@ -196,7 +196,8 @@ def activate_paths():
 def runtime_env(root, runtime):
     env = clean_env()
     env.update(SBE_SKILL_ROOT=str(root), SBE_RUNTIME_CHILD='1',
-               SBE_RUNTIME_TAG=runtime['python_tag'], SBE_RUNTIME_PATHS=json.dumps(runtime['paths']))
+               SBE_RUNTIME_TAG=runtime['python_tag'], SBE_RUNTIME_PATHS=json.dumps(runtime['paths']),
+               SBE_RUNTIME_PROFILE=runtime.get('profile', 'basic'))
     return env
 
 
@@ -211,7 +212,8 @@ def entrypoint(profile='layered'):
     runtime = resolve_runtime(root, profile); save_runtime(root, runtime)
     if Path(runtime['python']).resolve() == Path(sys.executable).resolve():
         os.environ.update(SBE_RUNTIME_CHILD='1', SBE_RUNTIME_TAG=runtime['python_tag'],
-                          SBE_RUNTIME_PATHS=json.dumps(runtime['paths']))
+                          SBE_RUNTIME_PATHS=json.dumps(runtime['paths']),
+                          SBE_RUNTIME_PROFILE=runtime.get('profile', 'basic'))
         sys.path[:0] = runtime['paths']; return root
     result = subprocess.run([runtime['python'], '-B', str(Path(sys.argv[0]).resolve()), *sys.argv[1:]],
                             env=runtime_env(root, runtime))
@@ -382,5 +384,6 @@ def main():
                       'runtime': runtime, 'reuse': not installed,
                       'execution_environment': {'SBE_SKILL_ROOT': str(root), 'SBE_RUNTIME_CHILD':'1',
                                                 'SBE_RUNTIME_TAG':runtime['python_tag'],
+                                                'SBE_RUNTIME_PROFILE':runtime.get('profile', 'basic'),
                                                 'SBE_RUNTIME_PATHS':json.dumps(runtime['paths'])}}, ensure_ascii=True, indent=2))
     return 0

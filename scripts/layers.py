@@ -12,9 +12,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 import uuid
+import zipfile
+import zlib
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from bootstrap import activate_paths,entrypoint
@@ -113,12 +116,71 @@ def inference_slot(root):
         if lock.exists() and json.loads(lock.read_text(encoding='utf-8')).get('token')==token:lock.unlink()
 
 
-def mobile_regions(rgb,plan,run):
-    selected={};reports={}
-    requested=[r for r in plan.get('regions',[]) if r.get('selector',{}).get('backend')=='mobilesam']
-    if not requested:return selected,reports
+SAM_CACHE_SCHEMA=1
+SAM_CACHE_ALGORITHM='prompt-predictions-v1'
+
+
+def sam_cache_context(plan,manifest,region,target,target_index,shape):
+    """All prompt, selection and source inputs; scoped to the owned image run."""
+    selector={k:v for k,v in region.get('selector',{}).items() if k!='targets'}
+    return {'schema':SAM_CACHE_SCHEMA,'algorithm':SAM_CACHE_ALGORITHM,
+            'source_sha256':plan['source_sha256'],
+            'checkpoint_sha256':manifest['checkpoint_sha256'],
+            'shape':list(shape),'region_id':region['id'],
+            'region_kind':region['kind'],'selector':selector,
+            'target_index':int(target_index),'target':target,
+            'background':plan.get('background',{})}
+
+
+def sam_cache_path(cache,context):
+    encoded=json.dumps(context,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode('utf-8')
+    # Keep filenames short for image folders near Windows' legacy MAX_PATH.
+    # Full provenance remains in the archive and is compared on every load;
+    # a truncated-name collision can only cause a miss, never a wrong reuse.
+    return cache/(hashlib.sha256(encoded).hexdigest()[:24]+'.npz')
+
+
+def sam_prediction_digest(masks,scores):
+    value=hashlib.sha256()
+    for array in (masks,scores):
+        value.update(str(array.dtype).encode('ascii'))
+        value.update(str(array.shape).encode('ascii'))
+        value.update(np.ascontiguousarray(array).tobytes())
+    return value.hexdigest()
+
+
+def load_sam_prediction(path,context,shape):
+    """Corrupt or stale prediction evidence is a miss, never a cached pass."""
+    try:
+        with path.open('rb') as handle:
+            with np.load(handle,allow_pickle=False) as state:
+                metadata=json.loads(str(state['metadata'].item()))
+                masks=np.asarray(state['masks']);scores=np.asarray(state['scores'])
+                stored_digest=str(state['prediction_sha256'].item())
+        if metadata!=context or masks.dtype!=np.bool_ or masks.shape!=(3,*shape):return None
+        if scores.shape!=(3,) or scores.dtype.kind!='f' or not np.isfinite(scores).all():return None
+        if stored_digest!=sam_prediction_digest(masks,scores):return None
+        return masks,scores
+    except (OSError,KeyError,TypeError,ValueError,IndexError,EOFError,zipfile.BadZipFile,zlib.error):
+        return None
+
+
+def save_sam_prediction(path,context,masks,scores):
+    path.parent.mkdir(exist_ok=True)
+    temporary=path.with_name(path.stem+'.p'+uuid.uuid4().hex[:8]+'.npz')
+    try:
+        np.savez_compressed(temporary,metadata=np.array(json.dumps(context,sort_keys=True,separators=(',',':'),ensure_ascii=False)),
+                            masks=masks,scores=scores,
+                            prediction_sha256=np.array(sam_prediction_digest(masks,scores)))
+        os.replace(temporary,path)
+    finally:
+        if temporary.exists():temporary.unlink()
+
+
+def infer_mobile_targets(rgb,plan,run,root,manifest,pending):
+    """Load one model only if at least one region prompt lacks valid evidence."""
     from bootstrap import dependencies
-    root=dependencies();manifest=bundle_check(root)
+    root=dependencies()
     with inference_slot(root):
         import torch
         torch.set_num_threads(4)
@@ -139,57 +201,85 @@ def mobile_regions(rgb,plan,run):
                 predictor.set_image(rgb)
                 torch.save({'source_sha256':plan['source_sha256'],'features':predictor.features.cpu(),
                             'original_size':list(predictor.original_size),'input_size':list(predictor.input_size)},path)
-            for region in requested:
-                union=np.zeros(rgb.shape[:2],bool);target_reports=[]
-                for target in region['selector']['targets']:
-                    positive=target['positive'];negative=target['negative']+plan['background'].get('known_points',[])
-                    coords=np.array(positive+negative) if positive or negative else None
-                    labels=np.array([1]*len(positive)+[0]*len(negative)) if coords is not None else None
-                    masks,scores,_=predictor.predict(box=np.asarray(target['box']) if 'box' in target else None,
-                        point_coords=coords,point_labels=labels,multimask_output=True)
-                    candidates=[]
-                    for i,raw in enumerate(masks):
-                        mask=nd.binary_fill_holes(raw) if region['selector'].get('fill_holes',False) else raw.copy()
-                        area=float(mask.mean());valid=area>region['selector'].get('min_fraction',.00001) and area<region['selector'].get('max_fraction',.93)
-                        positive_ok=all(point_mask_value(mask,positive))
-                        negative_ok=not any(point_mask_value(mask,negative))
-                        extra=0.
-                        if 'box' in target:
-                            x0,y0,x1,y1=map(int,target['box']);inside=mask[y0:y1,x0:x1].sum();extra=float((mask.sum()-inside)/max(mask.sum(),1))
-                            valid &= extra<=region['selector'].get('max_outside_box_fraction',.20)
-                        valid &= positive_ok and negative_ok
-                        candidates.append({'index':i,'valid':bool(valid),'model_score':float(scores[i]),
-                            'area_fraction':area,'positive_ok':positive_ok,'negative_ok':negative_ok,'outside_box_fraction':extra,
-                            'ranking':float(scores[i])-extra})
-                    feasible=[c for c in candidates if c['valid']]
-                    if not feasible:
-                        reports[region['id']]={'error':'No candidate passes point/area/background/box constraints. Refine this target with explicit positive/negative points.', 'candidates':candidates}
-                        break
-                    chosen=max(feasible,key=lambda c:c['ranking']);mask=masks[chosen['index']]
-                    if region['selector'].get('fill_holes',False):mask=nd.binary_fill_holes(mask)
-                    if region['selector'].get('refine_outline')=='contrast_component':
-                        # SAM supplies the semantic search domain; source contrast
-                        # supplies the actual CT/skull outline at original pixels.
-                        contrast=np.max(abs(rgb.astype(np.float32)-np.asarray(plan['background']['rgb'])),axis=2)
-                        domain=nd.binary_dilation(mask,iterations=3)
-                        if 'box' in target:
-                            bmask=np.zeros(mask.shape,bool);x0,y0,x1,y1=map(int,target['box']);bmask[y0:y1,x0:x1]=True;domain&=bmask
-                        labels_cc,n=nd.label((contrast>region['selector'].get('contrast_threshold',30))&domain)
-                        overlap=np.bincount(labels_cc[mask].ravel(),minlength=n+1);overlap[0]=0
-                        if not overlap.any():
-                            reports[region['id']]={'error':'No contrast component inside the SAM object; do not manufacture a convex hull.'};break
-                        component=labels_cc==int(overlap.argmax());mask=nd.binary_fill_holes(component)
-                        if not all(point_mask_value(mask,positive)) or any(point_mask_value(mask,negative)):
-                            reports[region['id']]={'error':'Contrast refinement lost foreground points or crossed background points.'};break
-                    # Different targets must correspond to distinct object regions.
-                    if union.any() and (mask&union).sum()/max(mask.sum(),1)>.85:
-                        reports[region['id']]={'error':'Target duplicates a previous instance; refine separate target boxes.'};break
-                    union|=mask;target_reports.append({'selected':chosen,'candidates':candidates})
-                else:
-                    selected[region['id']]=union
-                    reports[region['id']]={'target_count':len(target_reports),'targets':target_reports,
-                                          'raw_area':int(union.sum()),'checkpoint_sha256':manifest['checkpoint_sha256']}
+            for region,index,target,context,cache_path in pending:
+                positive=target['positive'];negative=target['negative']+plan['background'].get('known_points',[])
+                coords=np.array(positive+negative) if positive or negative else None
+                labels=np.array([1]*len(positive)+[0]*len(negative)) if coords is not None else None
+                masks,scores,_=predictor.predict(box=np.asarray(target['box']) if 'box' in target else None,
+                    point_coords=coords,point_labels=labels,multimask_output=True)
+                save_sam_prediction(cache_path,context,masks,scores)
         del predictor,model;gc.collect()
+
+
+def mobile_regions(rgb,plan,run):
+    selected={};reports={}
+    requested=[r for r in plan.get('regions',[]) if r.get('selector',{}).get('backend')=='mobilesam']
+    if not requested:return selected,reports
+    # Cache lookup stays before binary dependency imports, inference locking and
+    # model construction. Raw predictions, not pass flags, are reused: every
+    # candidate/point/box/area/CT/duplicate check below runs on hits too.
+    root=skill_root();manifest=bundle_check(root);cache=run/'sam_cache';cache.mkdir(exist_ok=True)
+    prediction_paths={};pending=[]
+    for region in requested:
+        for index,target in enumerate(region['selector']['targets']):
+            context=sam_cache_context(plan,manifest,region,target,index,rgb.shape[:2]);path=sam_cache_path(cache,context)
+            cached=load_sam_prediction(path,context,rgb.shape[:2]) if path.exists() else None
+            if cached is None:pending.append((region,index,target,context,path))
+            prediction_paths[(region['id'],index)]=(path,context)
+            # CT pages can have many targets. Do not keep three full-size
+            # predictions per target resident while inspecting other targets.
+            del cached
+    if pending:infer_mobile_targets(rgb,plan,run,root,manifest,pending)
+    for region in requested:
+        union=np.zeros(rgb.shape[:2],bool);target_reports=[]
+        for target_index,target in enumerate(region['selector']['targets']):
+            positive=target['positive'];negative=target['negative']+plan['background'].get('known_points',[])
+            cache_path,context=prediction_paths[(region['id'],target_index)]
+            cached=load_sam_prediction(cache_path,context,rgb.shape[:2])
+            if cached is None:raise ValueError('MobileSAM prediction evidence changed during processing; retry the local render.')
+            masks,scores=cached
+            candidates=[]
+            for i,raw in enumerate(masks):
+                mask=nd.binary_fill_holes(raw) if region['selector'].get('fill_holes',False) else raw.copy()
+                area=float(mask.mean());valid=area>region['selector'].get('min_fraction',.00001) and area<region['selector'].get('max_fraction',.93)
+                positive_ok=all(point_mask_value(mask,positive))
+                negative_ok=not any(point_mask_value(mask,negative))
+                extra=0.
+                if 'box' in target:
+                    x0,y0,x1,y1=map(int,target['box']);inside=mask[y0:y1,x0:x1].sum();extra=float((mask.sum()-inside)/max(mask.sum(),1))
+                    valid &= extra<=region['selector'].get('max_outside_box_fraction',.20)
+                valid &= positive_ok and negative_ok
+                candidates.append({'index':i,'valid':bool(valid),'model_score':float(scores[i]),
+                    'area_fraction':area,'positive_ok':positive_ok,'negative_ok':negative_ok,'outside_box_fraction':extra,
+                    'ranking':float(scores[i])-extra})
+            feasible=[c for c in candidates if c['valid']]
+            if not feasible:
+                reports[region['id']]={'error':'No candidate passes point/area/background/box constraints. Refine this target with explicit positive/negative points.', 'candidates':candidates}
+                break
+            chosen=max(feasible,key=lambda c:c['ranking']);mask=masks[chosen['index']]
+            if region['selector'].get('fill_holes',False):mask=nd.binary_fill_holes(mask)
+            if region['selector'].get('refine_outline')=='contrast_component':
+                # SAM supplies the semantic search domain; source contrast
+                # supplies the actual CT/skull outline at original pixels.
+                contrast=np.max(abs(rgb.astype(np.float32)-np.asarray(plan['background']['rgb'])),axis=2)
+                domain=nd.binary_dilation(mask,iterations=3)
+                if 'box' in target:
+                    bmask=np.zeros(mask.shape,bool);x0,y0,x1,y1=map(int,target['box']);bmask[y0:y1,x0:x1]=True;domain&=bmask
+                labels_cc,n=nd.label((contrast>region['selector'].get('contrast_threshold',30))&domain)
+                overlap=np.bincount(labels_cc[mask].ravel(),minlength=n+1);overlap[0]=0
+                if not overlap.any():
+                    reports[region['id']]={'error':'No contrast component inside the SAM object; do not manufacture a convex hull.'};break
+                component=labels_cc==int(overlap.argmax());mask=nd.binary_fill_holes(component)
+                if not all(point_mask_value(mask,positive)) or any(point_mask_value(mask,negative)):
+                    reports[region['id']]={'error':'Contrast refinement lost foreground points or crossed background points.'};break
+            # Different targets must correspond to distinct object regions.
+            if union.any() and (mask&union).sum()/max(mask.sum(),1)>.85:
+                reports[region['id']]={'error':'Target duplicates a previous instance; refine separate target boxes.'};break
+            union|=mask;target_reports.append({'selected':chosen,'candidates':candidates})
+        else:
+            selected[region['id']]=union
+            reports[region['id']]={'target_count':len(target_reports),'targets':target_reports,
+                                  'raw_area':int(union.sum()),'checkpoint_sha256':manifest['checkpoint_sha256']}
     return selected,reports
 
 
@@ -265,6 +355,62 @@ def compose_patch(result,patch,support,core,rgb,old_alpha,replace=False):
     result[core,:3]=rgb[core];result[core,3]=old_alpha[core]
 
 
+def layer_cache_key(region,plan,selected,dependency,algorithm):
+    # A source/background seed edit can change SAM selection or an adjacent
+    # topology selector without changing the region JSON. Include the resolved
+    # prior and full matte context so an old patch cannot undo the new choice.
+    prior=selected.get(region['id'])
+    context={'region':region,'background':plan['background'],
+             'source_sha256':plan['source_sha256'],'dependency':dependency,
+             'selected_mask_sha256':None if prior is None else hashlib.sha256(np.packbits(prior).tobytes()).hexdigest(),
+             'algorithm':algorithm}
+    return hashlib.sha256(json.dumps(context,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def immutable_evidence_link(source,destination):
+    """Expose one immutable cached PNG without re-encoding its pixels.
+
+    Hard links are ordinary files, not symlinks/reparse points. Nothing in the
+    renderer writes to these revision paths after linking them. Exclusive-copy
+    fallback preserves no-overwrite behavior on filesystems without hard links.
+    """
+    try:
+        os.link(source,destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        with destination.open('xb') as outgoing,source.open('rb') as incoming:
+            shutil.copyfileobj(incoming,outgoing)
+
+
+def cached_evidence_png(path,array):
+    """Encode each diagnostic at its original size once per layer cache key."""
+    if path.exists():return
+    temporary=path.with_name(path.stem+'.p'+uuid.uuid4().hex[:8]+'.png')
+    try:
+        Image.fromarray(array).save(temporary,optimize=True)
+        # A complete file replaces its temporary name atomically. Layer caches
+        # are owned by one image worker; no revision reader sees partial bytes.
+        os.replace(temporary,path)
+    finally:
+        if temporary.exists():temporary.unlink()
+
+
+def layer_evidence(layer,out,identifier,mask,core,support,exterior):
+    """Reuse immutable mask/core/trimap/adjacency/patch evidence across retries."""
+    cached_evidence_png(layer/'mask.png',mask.astype(np.uint8)*255)
+    cached_evidence_png(layer/'core.png',core.astype(np.uint8)*255)
+    if not (layer/'trimap.png').exists():
+        trimap=np.zeros(mask.shape,np.uint8);trimap[support]=128;trimap[core]=255
+        cached_evidence_png(layer/'trimap.png',trimap)
+    if not (layer/'adjacency.png').exists():
+        adjacency=nd.binary_dilation(exterior,iterations=2)&support
+        cached_evidence_png(layer/'adjacency.png',adjacency.astype(np.uint8)*255)
+    for suffix,cached in (('mask','mask.png'),('core','core.png'),('trimap','trimap.png'),
+                          ('background_adjacency','adjacency.png'),('candidate','patch.png')):
+        immutable_evidence_link(layer/cached,out/(identifier+'_'+suffix+'.png'))
+
+
 def render(source,run,plan_path,output_name):
     source,run,_,record=validate_run(source,run)
     plan_path=inside_run(run,plan_path);plan=json.loads(plan_path.read_text(encoding='utf-8'))
@@ -320,7 +466,7 @@ def render(source,run,plan_path,output_name):
                 ref=next(r for r in plan['regions'] if r['id']==region['around'])
                 dependency=hashlib.sha256(np.packbits(selected[region['around']]).tobytes()+json.dumps(ref,sort_keys=True).encode()).hexdigest()
             algorithm=FUR_ALGORITHM_VERSION if kind=='fur' else 'local-v1'
-            key=hashlib.sha256((json.dumps(region,sort_keys=True)+str(bg.tolist())+plan['source_sha256']+dependency+algorithm).encode()).hexdigest()
+            key=layer_cache_key(region,plan,selected,dependency,algorithm)
             layer=cache/(identifier+'-'+key[:16]);reused=layer.exists()
             if reused:
                 patch=np.array(Image.open(layer/'patch.png'));state=np.load(layer/'state.npz');core=state['core'];support=state['support'];m=state['mask']
@@ -371,12 +517,10 @@ def render(source,run,plan_path,output_name):
             if kind=='remove':result[support,3]=0
             elif kind=='ink':result[support]=patch[support]
             else:compose_patch(result,patch,support,core,rgb,old_alpha,replace=kind=='fur')
-            binary_image(out/(identifier+'_mask.png'),m);binary_image(out/(identifier+'_core.png'),core)
-            trimap=np.zeros(old_alpha.shape,np.uint8);trimap[support]=128;trimap[core]=255
-            Image.fromarray(trimap).save(out/(identifier+'_trimap.png'),optimize=True)
-            binary_image(out/(identifier+'_background_adjacency.png'),nd.binary_dilation(exterior,iterations=2)&support)
             # Patch alone is inspection evidence, not a recovered editable PSD.
-            Image.fromarray(patch).save(out/(identifier+'_candidate.png'),optimize=True)
+            # Cache immutable evidence once, then link/copy exact bytes into
+            # every revision instead of compressing unchanged full-size PNGs.
+            layer_evidence(layer,out,identifier,m,core,support,exterior)
             stats={'kind':kind,'raw_mask_pixels':int(m.sum()),'core_pixels':int(core.sum()),
                    'unknown_pixels':int((support&~core).sum()),'reused_unchanged_layer':reused,
                    'core_rgb_unchanged':bool(np.array_equal(result[core,:3],rgb[core])),

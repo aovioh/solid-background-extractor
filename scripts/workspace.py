@@ -84,7 +84,7 @@ def prepare(source: Path, candidate_only: bool = False) -> dict:
     scripts.mkdir()
     # Fixed skill resources remain installed. Copies and any per-image edits live
     # entirely in the assigned run so parallel agents never patch shared code.
-    for name in ("extract.py", "workspace.py", "bootstrap.py", "runtime_manager.py", "layers.py", "fur_matte.py"):
+    for name in ("extract.py", "workspace.py", "bootstrap.py", "runtime_manager.py", "layers.py", "fur_matte.py", "workflow.py"):
         shutil.copy2(Path(__file__).resolve().parent / name, scripts / name)
     runtime_temp = run / "runtime-temp"
     runtime_temp.mkdir()
