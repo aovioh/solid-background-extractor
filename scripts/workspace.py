@@ -1,6 +1,6 @@
 """Own per-image .tmp runs; publish verified transparent PNGs beside the source.
 
-Only owned, marked run directories can be cleaned. Never purge a caller's .tmp.
+Only owned, marked run directories can be cleaned; remove .tmp itself only empty.
 """
 from __future__ import annotations
 
@@ -162,9 +162,34 @@ def cleanup(source: Path, run: Path) -> dict:
                 raise ValueError(f"Cleanup refused linked/reparse artifact: {path}")
     shutil.rmtree(run)
     temp = run.parent
-    remaining = sorted(p.name for p in temp.iterdir())
-    return {"cleaned_run": str(run), "tmp_directory": str(temp), "tmp_empty": not remaining,
-            "remaining_unowned_or_active_entries": remaining}
+    # A nonrecursive rmdir is the final empty check, including when another
+    # worker creates a run between inspection and removal. Never purge peers.
+    temp_error = None
+    try:
+        check_path(temp)
+        temp.rmdir()
+    except FileNotFoundError:
+        pass  # Another finishing worker already removed the empty directory.
+    except (OSError, ValueError) as exc:
+        temp_error = str(exc)
+    removed = not os.path.lexists(temp)
+    remaining = []
+    inspected = False
+    if not removed:
+        try:
+            check_path(temp)
+            remaining = sorted(p.name for p in temp.iterdir())
+            inspected = True
+        except FileNotFoundError:
+            removed = True
+        except (OSError, ValueError) as exc:
+            temp_error = str(exc)
+    result = {"cleaned_run": str(run), "tmp_directory": str(temp),
+              "tmp_empty": removed or (inspected and not remaining),
+              "tmp_removed": removed, "remaining_unowned_or_active_entries": remaining}
+    if temp_error and not removed and not remaining:
+        result["tmp_cleanup_error"] = temp_error
+    return result
 
 
 def publish(source: Path, run: Path, candidate: Path, reviewed: bool, output_name: str | None = None) -> dict:
@@ -193,35 +218,55 @@ def publish(source: Path, run: Path, candidate: Path, reviewed: bool, output_nam
         review = json.loads(review_path.read_text(encoding='utf-8'))
         if review.get('decision') != 'pass' or review.get('candidate_sha256') != digest(candidate):
             raise ValueError('VL review does not approve the exact current candidate.')
+    final_available(final)
+    staged_path = candidate
     with Image.open(candidate) as image:
         if image.format != "PNG" or image.mode != "RGBA":
             raise ValueError("Publish candidate must be an RGBA PNG.")
         image.load()
-        if image.getchannel("A").getextrema()[0] == 255:
+        alpha = image.getchannel("A")
+        if alpha.getextrema()[0] == 255:
             raise ValueError("Candidate has no transparent pixels; inspect it before publication.")
+        bounds = alpha.getbbox()
+        if bounds is None:
+            raise ValueError("Candidate is fully transparent; there is no foreground to publish.")
         with Image.open(source) as original:
             from PIL import ImageOps
             if image.size != ImageOps.exif_transpose(original).size:
-                raise ValueError("Publish original-size RGBA only; no unrequested resizing/cropping.")
+                raise ValueError("Review candidate must use the full oriented source canvas; publication trims it automatically.")
+        original_size = image.size
+        trimmed = bounds != (0, 0, image.width, image.height)
+        if trimmed:
+            # Preserve the exact reviewed candidate/hash. Derive the deliverable
+            # without resampling or thresholding; even alpha=1 remains content.
+            expected = image.crop(bounds)
+            staged_path = run / ("publication-" + uuid.uuid4().hex + ".png")
+            with staged_path.open("xb") as handle:
+                expected.save(handle, format="PNG", optimize=True)
+            with Image.open(staged_path) as staged:
+                staged.load()
+                if staged.mode != expected.mode or staged.size != expected.size or any(
+                        extrema != (0, 0) for extrema in ImageChops.difference(staged, expected).getextrema()):
+                    raise RuntimeError("Trimmed publication PNG changed reviewed pixels.")
     # On the same volume, a hard link publishes the complete file atomically and
     # fails if the final name exists. Cleanup later removes only the staged name.
     # Filesystems lacking hard links fall back to exclusive creation (not atomic).
-    final_available(final)
     try:
-        os.link(candidate, final)
+        os.link(staged_path, final)
         atomic = True
     except FileExistsError:
         raise
     except OSError:
-        with final.open("xb") as destination, candidate.open("rb") as incoming:
+        with final.open("xb") as destination, staged_path.open("rb") as incoming:
             shutil.copyfileobj(incoming, destination)
         atomic = False
-    with Image.open(final) as saved, Image.open(candidate) as staged:
+    with Image.open(final) as saved, Image.open(staged_path) as staged:
         saved.load()
         if saved.mode != staged.mode or saved.size != staged.size or any(
                 ImageChops.difference(saved, staged).getextrema()[i] != (0, 0) for i in range(4)):
             raise RuntimeError(f"Published PNG verification failed; inspect {final}")
     result = {"output": str(final), "size": list(saved.size), "sha256": digest(final),
+              "original_size": list(original_size), "crop_box": list(bounds), "trimmed": trimmed,
               "atomic_publication": atomic,
               "source_unchanged": digest(source) == record["source_sha256"]}
     # Defer cleanup to the parent coordinator; workers never erase another job.

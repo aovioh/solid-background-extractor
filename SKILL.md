@@ -5,7 +5,7 @@ description: "Remove solid or nearly solid backgrounds and matte-colored edge fr
 
 # Solid Background Extractor
 
-Deliver an original-size transparent PNG with clean RGB and alpha edges. Use the bundled production facade; it assembles plans and manages evidence, revisions and publication. The agent chooses image semantics and actually reviews the pictures.
+Deliver a transparent PNG with clean RGB and alpha edges, tightly cropped to its nonzero-alpha bounds with no padding or resampling. Internal candidates and review keep the full source canvas; publication automatically trims fully transparent margins on all four sides, retaining even alpha=1 detail. Use the bundled production facade; it assembles plans and manages evidence, revisions and publication. The agent chooses image semantics and actually reviews the pictures.
 
 ## Production entry point
 
@@ -46,7 +46,7 @@ The coordinator handles one shared runtime check and batch path/name preflight. 
 - MobileSAM supplies a spatial prior, never final alpha. Keep opaque cores, unknown edge bands, topology and RGB dematting. Fur uses a transparent base and its dedicated solver; glow stays translucent. Do not replace them with opaque protection to conceal defects.
 - Actually view the source and final light/dark/color composites, alpha/region board and enlarged critical edges. Check every caption, letter counters, faint dots, shared-color subject parts and each protected object's boundary. Generate extra crops if automatic evidence misses an important location. Numerical success alone cannot approve an image.
 - Review is attached to the exact candidate hash. A failed numerical check blocks publication. Revise only identified failing regions, at most twice; report unresolved cases honestly. No automatic visual pass.
-- All per-image recipes, copied scripts, masks and evidence stay under the source parent's owned `.tmp/solid-background-<id>` run. Final output is directly beside the source: **`<source stem>transparent.png`**. No source edits, silent overwrites, extra default deliverables or unknown-`.tmp` deletion. `finish` verifies publication and cleans that run after all users have stopped; `discard` cleans an owned rejected run. Keep worker runs until the coordinator is ready.
+- All per-image recipes, copied scripts, masks and evidence stay under the source parent's owned `.tmp/solid-background-<id>` run. Final output is directly beside the source: **`<source stem>transparent.png`**, with fully transparent outer margins trimmed automatically. No source edits, silent overwrites, extra default deliverables or unknown-`.tmp` deletion. `finish` verifies publication and cleans that run after all users have stopped; `discard` cleans an owned rejected run. Cleanup removes `.tmp` itself when empty; if other runs/unknown files remain, preserve them and report the remainder. Keep worker runs until the coordinator is ready.
 - Deliver clickable final PNG links, cleanup status and material limitations. Do not link temporary previews after cleanup. Text files use UTF-8 without BOM.
 
 ## Runtime and conditional references

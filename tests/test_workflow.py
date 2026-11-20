@@ -65,6 +65,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertTrue(Path(result['output']).exists())
         self.assertTrue(result['source_unchanged'])
         self.assertFalse(self.run.exists())
+        self.assertTrue(result['trimmed'])
+        self.assertTrue(result['cleanup']['tmp_removed'])
+        self.assertFalse((self.root/'.tmp').exists())
 
     def test_approved_status_and_cleanup_retry_preserve_published_result(self):
         flow.process(self.run, self.recipe(), True)
